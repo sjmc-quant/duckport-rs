@@ -67,7 +67,6 @@ def test_asset_class_on_the_rows_own_columns():
     assert kline_sql("usdt_perp", row_columns=True) == kline_sql("usdt_perp")
     # without the columns the symbols still come from exginfo
     assert "symbol IN (SELECT symbol FROM data.exginfo" in kline_sql("usdt_perp", asset_class="crypto")
-    raises(lambda: kline_sql("usdt_spot", asset_class="crypto", row_columns=True), "only supported for perp markets")
     raises(lambda: kline_sql("usdt_perp", asset_class="a'b", row_columns=True), "Invalid asset_class")
 
 
@@ -131,9 +130,18 @@ def test_a_chunk_without_rows_does_not_fail_the_others():
         raise AssertionError("expected the Binder Error")
 
 
-def test_asset_class_is_refused_on_spot():
-    raises(lambda: kline_sql("usdt_spot", asset_class="crypto"), "only supported for perp markets")
-    raises(lambda: build_exginfo_sql("data", "usdt_spot", "crypto"), "only supported for perp markets")
+def test_asset_class_on_spot():
+    """Spot rows carry underlying_type since binance-ingestor 0.8.0: COIN, or BSTOCK."""
+    for value, clause in (("crypto", "underlying_type = 'COIN'"), ("tradifi", "underlying_type <> 'COIN'"),
+                          ("bstock", "underlying_type = 'BSTOCK'"), ("COIN", "underlying_type = 'COIN'")):
+        sql = kline_sql("usdt_spot", asset_class=value, row_columns=True)
+        assert f"AND ({clause})" in sql and "contract_type" not in sql and "exginfo" not in sql, sql
+        assert build_exginfo_sql("data", "usdt_spot", value) == \
+            f"SELECT * FROM data.exginfo WHERE market = 'usdt_spot' AND {clause}"
+    assert "underlying_type" not in kline_sql("usdt_spot")
+    # a spot table without the column: exginfo had no class for spot either, so no fallback
+    raises(lambda: kline_sql("usdt_spot", asset_class="crypto"), "binance-ingestor >= 0.8.0")
+    raises(lambda: perp_asset_where("usdt_spot", "crypto"), "only supported for perp markets")
 
 
 if __name__ == "__main__":
