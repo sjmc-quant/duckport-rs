@@ -92,25 +92,46 @@ _KLINE_MARKETS = ("usdt_perp", "usdt_spot", "others_perp")
 _PERP_MARKETS = ("usdt_perp", "others_perp")
 _EQUITY_UNDERLYING_TYPES = ("EQUITY", "HK_EQUITY", "KR_EQUITY", "CN_EQUITY")
 _ASSET_CLASS_RE = re.compile(r"^[A-Za-z0-9_]+$")
+_SPOT_ASSET_MARKETS = ("usdt_spot",)
 _ASSET_CLASS_MARKETS_ERROR = (
     "asset_class is only supported for perp markets: " + ", ".join(_PERP_MARKETS)
 )
+_SPOT_ASSET_CLASS_ERROR = (
+    "asset_class on a spot market needs the underlying_type column on its kline "
+    "table (binance-ingestor >= 0.8.0)"
+)
 
 
-_ASSET_COLUMNS = ("contract_type", "underlying_type")
+def _asset_columns(market: str) -> tuple:
+    """The per-row asset columns of ``market``'s kline table."""
+    if market in _PERP_MARKETS:
+        return ("contract_type", "underlying_type")
+    if market in _SPOT_ASSET_MARKETS:
+        return ("underlying_type",)
+    return ()
 
 
-def _asset_class_clause(asset_class: str) -> str:
+def _asset_class_clause(asset_class: str, market: str = "usdt_perp") -> str:
     """Predicate on ``contract_type`` / ``underlying_type`` for an asset_class value.
 
     ``crypto`` / ``tradifi`` select contract types. ``EQUITY`` also includes
     HK, KR and CN equity. Any other value matches ``underlying_type`` exactly.
     The two columns have the same names and values in ``data.exginfo`` and on
     the rows of a perp kline table, so the clause serves both.
+
+    A spot market has ``underlying_type`` only: ``COIN``, or ``BSTOCK`` for
+    Binance's tokenized securities. ``crypto`` is ``COIN``, ``tradifi`` is
+    everything else.
     """
     if not _ASSET_CLASS_RE.fullmatch(asset_class):
         raise ValueError(f"Invalid asset_class: {asset_class!r}")
     key = asset_class.upper()
+    if market in _SPOT_ASSET_MARKETS:
+        if key == "CRYPTO":
+            return "underlying_type = 'COIN'"
+        if key in ("TRADIFI", "TRADFI"):
+            return "underlying_type <> 'COIN'"
+        return f"underlying_type = '{key}'"
     if key == "CRYPTO":
         return "contract_type = 'PERPETUAL'"
     if key in ("TRADIFI", "TRADFI"):
@@ -124,16 +145,23 @@ def _asset_class_clause(asset_class: str) -> str:
     return f"underlying_type = '{key}'"
 
 
-def perp_asset_where(market: str, asset_class: Optional[str] = None) -> str:
-    """WHERE fragment for data.exginfo rows of a perp market."""
-    if market not in _PERP_MARKETS:
-        raise ValueError(_ASSET_CLASS_MARKETS_ERROR)
+def _asset_where(market: str, asset_class: Optional[str] = None) -> str:
+    """WHERE fragment for data.exginfo rows of a market that has an asset class."""
+    if not _asset_columns(market):
+        raise ValueError(f"asset_class is not supported for market {market!r}")
     where = f"market = '{market}'"
     if asset_class is None:
         return where
     if not isinstance(asset_class, str):
         raise ValueError(f"Invalid asset_class: {asset_class!r}")
-    return f"{where} AND {_asset_class_clause(asset_class)}"
+    return f"{where} AND {_asset_class_clause(asset_class, market)}"
+
+
+def perp_asset_where(market: str, asset_class: Optional[str] = None) -> str:
+    """WHERE fragment for data.exginfo rows of a perp market."""
+    if market not in _PERP_MARKETS:
+        raise ValueError(_ASSET_CLASS_MARKETS_ERROR)
+    return _asset_where(market, asset_class)
 
 
 def usdt_perp_asset_where(asset_class: Optional[str] = None) -> str:
@@ -152,7 +180,7 @@ def build_exginfo_sql(
     if asset_class is None:
         return f"SELECT * FROM {schema}.exginfo WHERE market = '{market}'"
     return (
-        f"SELECT * FROM {schema}.exginfo WHERE {perp_asset_where(market, asset_class)}"
+        f"SELECT * FROM {schema}.exginfo WHERE {_asset_where(market, asset_class)}"
     )
 
 
@@ -164,21 +192,25 @@ def _resample_extra_predicate(
 ) -> Optional[str]:
     """asset_class predicate shared by the resample and its symbol-count query.
 
-    ``row_columns``: the kline table carries ``contract_type`` /
-    ``underlying_type`` on every row (binance-ingestor >= 0.7.0), so the rows are
-    filtered directly. This covers delisted symbols and gives each row the class
-    it had at its own time. Without the columns the symbols come from
-    ``data.exginfo``, which only knows what trades now.
+    ``row_columns``: the kline table carries its asset columns on every row
+    (perp: ``contract_type`` / ``underlying_type``, binance-ingestor >= 0.7.0;
+    spot: ``underlying_type``, >= 0.8.0), so the rows are filtered directly.
+    This covers delisted symbols and gives each row the class it had at its own
+    time. Without the columns a perp market takes the symbols from
+    ``data.exginfo``, which only knows what trades now; a spot market has no
+    such fallback (its exginfo rows had no class before 0.8.0).
     """
     if asset_class is None:
         return None
-    where = perp_asset_where(market, asset_class)       # also validates market and value
+    where = _asset_where(market, asset_class)       # also validates market and value
     if row_columns:
         return f"({where.split(' AND ', 1)[1]})"
+    if market not in _PERP_MARKETS:
+        raise ValueError(_SPOT_ASSET_CLASS_ERROR)
     return (
         "symbol IN ("
         f"SELECT symbol FROM {schema}.exginfo "
-        f"WHERE {perp_asset_where(market, asset_class)}"
+        f"WHERE {where}"
         ")"
     )
 
@@ -416,8 +448,9 @@ class DuckportConsumer:
     ) -> pa.Table:
         """Resample K-line data for all symbols in a market.
 
-        Mirrors old FlightClient.get_market(). ``asset_class`` applies only to
-        the perp markets (``usdt_perp``, ``others_perp``). Omit it to keep the original mixed result. ``crypto``
+        Mirrors old FlightClient.get_market(). ``asset_class`` applies to
+        the perp markets (``usdt_perp``, ``others_perp``) and, as ``crypto`` /
+        ``tradifi`` / ``BSTOCK``, to ``usdt_spot``. Omit it to keep the original mixed result. ``crypto``
         and ``tradifi`` select contract types. ``EQUITY`` also includes HK, KR
         and CN equity. Other values match ``exginfo.underlying_type``.
 
@@ -536,22 +569,23 @@ class DuckportConsumer:
     def _has_asset_columns(self, market: str) -> bool:
         """Whether ``market``'s kline table has the per-row asset columns.
 
-        Tables written by binance-ingestor < 0.7.0 do not; asset_class then goes
-        through exginfo as before. The answer is kept for this client's lifetime.
+        Perp tables written by binance-ingestor < 0.7.0 do not; asset_class then
+        goes through exginfo as before. Spot tables have theirs since 0.8.0. The answer is kept for this client's lifetime.
         """
         known = self._asset_columns.get(market)
         if known is not None:
             return known
-        if market not in _PERP_MARKETS:
+        columns = _asset_columns(market)
+        if not columns:
             return False
-        names = ", ".join(f"'{name}'" for name in _ASSET_COLUMNS)
+        names = ", ".join(f"'{name}'" for name in columns)
         try:
             table = self.query(
                 "SELECT count(*) AS n FROM information_schema.columns "
                 f"WHERE table_schema = '{self._schema}' "
                 f"AND table_name = '{market}{self._suffix}' AND column_name IN ({names})"
             )
-            found = int(table.column("n")[0].as_py() or 0) == len(_ASSET_COLUMNS)
+            found = int(table.column("n")[0].as_py() or 0) == len(columns)
         except Exception as e:
             logger.warning("asset column check failed for %s, using exginfo: %s", market, e)
             return False
