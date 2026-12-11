@@ -351,9 +351,11 @@ duck_time = c.wait_duck_time("usdt_perp", after=last, timeout=120)
 
 `wait_duck_time(market, after=None, timeout=None)` 等的是 `data.watermark` 里 `{market}{suffix}` 这一行，返回带 UTC 时区的 `duck_time`；`after` 不带时区时按 UTC 处理，不传 `after` 时有水位就立即返回。服务端没有 `duckport.watch_watermark`（版本较早）时自动改为每秒查一次 `data.watermark`。需要同时看多张表时用 `watch_watermark()`，它逐条产出 `{table_name: duck_time}`。
 
-`asset_class` 只对合约市场（`usdt_perp`、`others_perp`）生效，`get_market`、`get_symbol`、`get_exginfo` 共用。`crypto` 对应 `contract_type='PERPETUAL'`，`tradifi` 对应 `TRADIFI_PERPETUAL`。`usdt_spot` 不能传这个参数。直接 `query()` 读 `usdt_perp_5m` 或 `usdt_perp_funding` 不会套用该过滤。
+`asset_class` 只对合约市场（`usdt_perp`、`others_perp`）生效，`get_market`、`get_symbol`、`get_exginfo` 共用。`crypto` 对应 `contract_type='PERPETUAL'`，`tradifi` 对应 `TRADIFI_PERPETUAL`。现货见下一段。直接 `query()` 读 `usdt_perp_5m` 或 `usdt_perp_funding` 不会套用该过滤。
 
 合约 K 线表（`usdt_perp_*`、`others_perp_*`）自 binance-ingestor 0.7.0 起每行带 `contract_type` 和 `underlying_type` 两列，`get_market` / `get_symbol` 的 `asset_class` 直接按这两列过滤：已下架的合约也在结果里，同一个 symbol 先后挂过不同合约时（如 ANTUSDT，2024-04 前是 Crypto，2026-11 起是 TradFi）各段归各自的类别，盘前阶段的行是 `PREMARKET`。表上没有这两列时（插件版本更早）退回按 `exginfo` 当前在交易的 symbol 过滤。`get_exginfo` 始终只反映当前在交易的合约。按 `underlying_type` 细分（`PREMARKET`、`COIN`、`EQUITY` 等）时，类型在重采样周期中途变化的那一根 K 线两边都凑不满，不会返回。
+
+现货 K 线表（`usdt_spot_*`）自 binance-ingestor 0.8.0 起每行带 `underlying_type` 一列：币安的代币化证券 bStocks（`AAPLBUSDT`、`QQQBUSDT` 等，2026-06-11 起）是 `BSTOCK`，其余是 `COIN`。`asset_class="crypto"` 只返回 `COIN`，`"tradifi"` 返回非 `COIN` 的行，`"BSTOCK"` 精确匹配；不传时两者都返回。`get_exginfo("usdt_spot", asset_class=...)` 按同样的值过滤当前在交易的交易对。现货表上没有这一列时（插件版本更早）传 `asset_class` 会报错。币安的现货 exchangeInfo 没有这个分类字段，插件按交易分组 `TRD_GRP_261` 和 binance.com 产品列表的 `bStocks` 标签判定，两者都不是文档保证的接口。
 
 ---
 
